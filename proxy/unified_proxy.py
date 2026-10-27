@@ -73,7 +73,8 @@ if os.path.exists(_env_file):
 # Import protocol and tokenizer
 from a2p_protocol import (
     A2PProtocol, A2PConnection, PacketType, Packet,
-    CAP_40_COL, CAP_80_COL, CAP_LOWERCASE, CAP_AUX_RAM, CAP_DEPLOY,
+    CAP_40_COL, CAP_80_COL, CAP_LOWERCASE, CAP_AUX_RAM, CAP_DEPLOY, CAP_PEEK,
+    PEEK_MAX, PEEK_SNAP, SNAP_SIZE, MEM_OK,
     DEPLOY_MAIN, DEPLOY_AUX, PURPOSE_PROGRAM, PURPOSE_PREVIEW, LOAD_CHUNK,
     create_code_packets, create_response_packets,
     MAX_DATA_SIZE
@@ -83,6 +84,8 @@ from agentic_claude import (AgenticClaude, MODEL_IDS, MODEL_NAMES as AGENT_MODEL
                             MODEL_SONNET, MODEL_OPUS, MODEL_HAIKU, EFFORTS)
 from emulator_bridge import mcp_call as emulator_mcp_call, get_bridge
 import deploy
+import apple_memory
+from apple_memory import AppleMemoryError
 from agentic_claude import WORKSPACE as _AGENT_WORKSPACE
 
 
@@ -420,6 +423,11 @@ class AppleIISession:
         self.bytes_recd = 0  # Track bytes received
         self.has_aux = True      # updated from INIT
         self.can_deploy = False  # client speaks DEPLOY/LOAD/RUN/SHOW
+        self.can_peek = False    # client answers PEEK (memory reads)
+        self._peek_lock = threading.Lock()       # one memory read at a time
+        self._mem_cond = threading.Condition()   # MEM reply -> waiting reader
+        self._peek_wanted = None                 # (bank, address) being read
+        self._mem_reply = None
 
     # ------------------------------------------------------------------
     # Connection
@@ -468,6 +476,8 @@ class AppleIISession:
             self._handle_init(packet)
         elif packet.ptype == PacketType.CHAT:
             self._handle_chat(packet)
+        elif packet.ptype == PacketType.MEM:
+            self._on_mem(packet)
 
     def _handle_init(self, packet: Packet):
         """Handle INIT packet: capabilities, model, display, version."""
@@ -477,13 +487,15 @@ class AppleIISession:
             self.columns = 80 if (self.capabilities & CAP_80_COL) else 40
             self.has_aux = bool(self.capabilities & CAP_AUX_RAM)
             self.can_deploy = bool(self.capabilities & CAP_DEPLOY)
+            self.can_peek = bool(self.capabilities & CAP_PEEK)
             if len(packet.data) > 1:
                 self.model = packet.data[1] if packet.data[1] in MODEL_IDS else MODEL_OPUS
             if len(packet.data) > 2:
                 display_name = {0: '40', 1: '40L', 2: '80'}.get(packet.data[2], '40')
             version = packet.data[3] if len(packet.data) > 3 else 1
             print(f"[Session] caps={self.capabilities:#x} aux={self.has_aux} "
-                  f"deploy={self.can_deploy} v{version} model={MODEL_NAMES.get(self.model)}")
+                  f"deploy={self.can_deploy} peek={self.can_peek} v{version} "
+                  f"model={MODEL_NAMES.get(self.model)}")
 
         self._send_status(f"CONNECTED - {MODEL_NAMES.get(self.model, 'OPUS').upper()}")
 
@@ -575,6 +587,7 @@ class AppleIISession:
                 "/PROMPT <TXT> - STANDING ORDERS\n"
                 "/DISPLAY 40|40L|80 - SCREEN\n"
                 "/LIMIT <N> - MAX STEPS\n"
+                "/PEEK <ADDR> [N] - SHOW MEMORY\n"
                 "/EXIT - DROP TO BASIC\n"
                 "ESC WHILE I WORK - STOP ME\n"
                 "IN A PROGRAM: ESC OR CTRL-RESET\n"
@@ -621,6 +634,8 @@ class AppleIISession:
             self._send_response(f"PROMPT SET: {arg[:30]}" if arg else "PROMPT CLEARED")
         elif command == 'SEND':
             self._handle_send(arg)
+        elif command == 'PEEK':
+            self._peek_command(arg)
         elif command == 'UNDO':
             self._handle_undo()
         elif command == 'VERSIONS':
@@ -830,6 +845,120 @@ class AppleIISession:
         """End of an agentic response - never throttled or dropped."""
         self._send(self.proto.encode_status("DONE"))
 
+    # ------------------------------------------------------------------
+    # Reading the Apple II's memory (PEEK -> MEM)
+    # ------------------------------------------------------------------
+
+    PEEK_TIMEOUT = 3.0   # seconds per 128 bytes; it answers within a frame or two
+
+    def read_memory(self, bank: int, address: int, count: int) -> bytes:
+        """count bytes of the Apple II's memory. It answers from its wait
+        loop, so this works while it waits for a reply (during a request).
+        Never blocks for long: raises AppleMemoryError instead."""
+        if not self.can_peek:
+            raise AppleMemoryError("This Apple II runs an older agent that can't read its memory.")
+        out = bytearray()
+        with self._peek_lock:
+            while count > 0:
+                n = min(count, PEEK_MAX)
+                out += self._peek_once(bank, address, n)
+                address = (address + n) & 0xFFFF
+                count -= n
+        return bytes(out)
+
+    def _peek_once(self, bank: int, address: int, n: int) -> bytes:
+        name = apple_memory.BANK_NAMES.get(bank, str(bank))
+        for _ in range(2):                          # one retry: a packet can get lost
+            with self._mem_cond:
+                self._mem_reply = None
+                self._peek_wanted = (bank, address)
+            self._send(self.proto.encode_peek(bank, address, n), pause=0)
+            deadline = time.time() + self.PEEK_TIMEOUT
+            with self._mem_cond:
+                while self._mem_reply is None and self.running:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    self._mem_cond.wait(left)
+                reply, self._mem_reply, self._peek_wanted = self._mem_reply, None, None
+            if reply is None:
+                if not self.running:
+                    break
+                continue
+            status, data = reply
+            if status != MEM_OK:
+                raise AppleMemoryError(f"The Apple II won't read {name} ${address:04X}-"
+                                       f"${address + n - 1:04X}.")
+            if len(data) != n:
+                raise AppleMemoryError(f"The Apple II sent {len(data)} bytes instead of {n}.")
+            return data
+        raise AppleMemoryError("The Apple II didn't answer. It answers while it waits for a reply, "
+                               "so it may be running a program or showing its READY prompt.")
+
+    def _on_mem(self, packet: Packet):
+        """MEM: status, bank, addr(2), bytes - hand it to the waiting reader."""
+        d = packet.data
+        if len(d) < 4:
+            return
+        key = (d[1], d[2] | (d[3] << 8))
+        with self._mem_cond:
+            if self._peek_wanted == key:            # (a late answer to an old ask: dropped)
+                self._mem_reply = (d[0], bytes(d[4:]))
+                self._mem_cond.notify_all()
+
+    def _program_exchange(self) -> bool:
+        """Was the last program launched swapped ($6000-$BEFF in aux)?"""
+        agent = self._agent()
+        history = getattr(agent, "deploy_history", None) if agent else None
+        if history:
+            return history[-1].mode == deploy.MODE_EXCHANGE
+        return bool(self.has_aux)
+
+    def read_area(self, area: str, address: int, count: int):
+        """Bytes of an area (apple_memory.AREAS); None where not readable."""
+        return apple_memory.read_area(self.read_memory, area, address, count,
+                                      self._program_exchange())
+
+    def crash_report(self, message: str) -> str:
+        """For a FIX: request: how the program left the machine. '' if unavailable."""
+        if not self.can_peek:
+            return ""
+        try:
+            snapshot = self.read_memory(PEEK_SNAP, 0, SNAP_SIZE)
+        except AppleMemoryError as e:
+            print(f"[Session] crash report: {e}")
+            return ""
+        agent = self._agent()
+        history = getattr(agent, "deploy_history", None) if agent else None
+        name = history[-1].name if history else ""
+        return apple_memory.crash_report(snapshot, crashed="CRASHED" in message.upper(), program=name)
+
+    def _peek_command(self, arg: str):
+        """/PEEK ADDR [COUNT] [AREA] - show the Apple II's own memory on it."""
+        parts = arg.split()
+        try:
+            address = int(parts[0].lstrip("$"), 16)
+            count = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 64
+            area = next((p.lower() for p in parts[1:] if p.lower() in apple_memory.AREAS), "program")
+            if not 0 <= address <= 0xFFFF:
+                raise ValueError
+        except (ValueError, IndexError):
+            self._send_response("USE: /PEEK ADDR [COUNT] [MAIN|AUX|LC1|LC2|SNAPSHOT]\n"
+                                "E.G. /PEEK 6000 32 AUX")
+            return
+        count = max(1, min(count, 256, 0x10000 - address))
+
+        def work():
+            try:
+                data = self.read_area(area, address, count)
+                width = 8 if self.columns < 80 else 16
+                text = apple_memory.hexdump(address, data, width=width).upper()
+                self._send_response(f"{area.upper()} ${address:04X}:\n{text}")
+            except AppleMemoryError as e:
+                self._send_response(str(e).upper())
+        # The answers come in on this connection's reader: don't wait on it here
+        threading.Thread(target=work, daemon=True).start()
+
     def _send_loads(self, base: int, data: bytes, progress: Optional[str] = None):
         """Stream bytes to the Apple II as LOAD packets."""
         batch = []
@@ -951,6 +1080,12 @@ class AppleIISession:
         if not self.keep_history:
             agent.clear_conversation()
         agent.session = self
+        if message.upper().startswith("FIX:") and self.can_peek:
+            self._send_status("READING YOUR APPLE II'S MEMORY")
+            report = self.crash_report(message)
+            if report:
+                agent._line("* READ THE CRASH SNAPSHOT FROM YOUR APPLE II")
+                message = message + "\n\n" + report
         try:
             agent.run_agentic(message, model=MODEL_IDS.get(self.model, MODEL_IDS[MODEL_OPUS]),
                               max_turns=self.max_turns)

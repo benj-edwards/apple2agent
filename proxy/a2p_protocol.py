@@ -58,6 +58,8 @@ class PacketType(IntEnum):
     DEPLOY = 0x08  # Begin program/preview transfer
     RUN = 0x09     # Program ready - launch descriptor
     SHOW = 0x0A    # Text / HGR preview display
+    PEEK = 0x0B    # Read memory: bank(1) + addr(2) + count(1)
+    MEM = 0x0C     # (Apple II -> proxy) status, bank, addr(2), bytes
     SUSPEND = 0x10 # Suspend to BASIC/ProDOS
     RESUME = 0x11  # Resume from suspend
     ERR = 0x0F     # Error message
@@ -70,6 +72,19 @@ CAP_LOWERCASE = 0x02   # Supports lowercase
 CAP_MOUSE = 0x04       # Has mouse card
 CAP_AUX_RAM = 0x08     # 128K //e - aux memory available (EXCHANGE launches)
 CAP_DEPLOY = 0x10      # Client understands DEPLOY/LOAD/RUN/SHOW
+CAP_PEEK = 0x20        # Client answers PEEK with MEM (memory reads)
+
+# PEEK banks (asm/agent_deploy.s)
+PEEK_MAIN = 0          # main memory as mapped now ($C000-$CFFF refused)
+PEEK_AUX = 1           # aux memory $0200-$BFFF
+PEEK_LC2 = 2           # language card RAM bank 2 ($D000-$FFFF)
+PEEK_LC1 = 3           # language card RAM bank 1 ($D000-$FFFF)
+PEEK_SNAP = 4          # how the last program left zero page ($000), the stack
+                       # page ($100) and the text screen ($200, 960 bytes)
+PEEK_MAX = 128         # bytes per PEEK
+SNAP_SIZE = 0x5C0
+MEM_OK = 0
+MEM_REFUSED = 1
 
 # DEPLOY packet values
 DEPLOY_MAIN = 0        # LOAD writes main memory
@@ -226,6 +241,10 @@ class A2PProtocol:
     def encode_show(self, mode: int) -> bytes:
         """Create SHOW packet: 0 = text, 1 = HGR preview."""
         return self.encode(PacketType.SHOW, bytes([mode]))
+
+    def encode_peek(self, bank: int, address: int, count: int) -> bytes:
+        """Create PEEK packet: send me count (1-128) bytes of bank at address."""
+        return self.encode(PacketType.PEEK, bytes([bank]) + struct.pack('<H', address) + bytes([count]))
 
     def decode_packet(self, data: bytes) -> Optional[Packet]:
         """

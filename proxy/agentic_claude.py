@@ -84,7 +84,7 @@ HOW YOU WORK
 
 Big programs (a deluxe game, thousands of lines): don't design the whole thing in your head first - one response holds only so much, and planning everything up front can use it all up before a line is written. Sketch the plan briefly, write a first playable version (the main loop, drawing, controls), test it, then add the rest in pieces with edit_file, testing as you go. Write a long file in parts: write_file the first part, then edit_file to append the rest.
 
-Even small programs get one quick emulator run before deploying - a typo should never reach the user. If the user just asks a question or chats, answer briefly without building anything. If they report a problem ("FIX: ..."), it came from their real Apple II: read the file, fix it, test, redeploy.
+Even small programs get one quick emulator run before deploying - a typo should never reach the user. If the user just asks a question or chats, answer briefly without building anything. If they report a problem ("FIX: ..."), it came from their real Apple II: read the file, fix it, test, redeploy. A FIX request usually carries a crash report from their machine (registers, stack, zero page, the screen as the program left it); apple_memory reads anything else there while they wait for you - use it when the cause isn't plain from the report and your own emulator runs, especially for something that works in the emulator but not on their machine.
 
 WHAT THE USER SEES WHILE YOU WORK
 They watch a live log on their Apple II: your short notes between steps, each tool step, your code scrolling by as you write it, emulator output, and your hi-res test screenshots as previews. Before each major step write one short plain sentence about what you're doing ("Drawing the city skyline next."). Keep notes friendly and brief.
@@ -268,6 +268,29 @@ TOOLS = [
         },
     },
     {
+        "name": "apple_memory",
+        "description": "Read memory on the user's REAL Apple II (not your emulator), to debug a program "
+                       "that crashed or misbehaved on their machine. area 'program' (default) shows "
+                       "memory as the last program left it: zero page ($0000-$00FF), the stack page "
+                       "($0100-$01FF) and the text screen ($0400-$07FF, the 64 screen-hole bytes "
+                       "excepted) come from a snapshot the Apple II took the moment the program ended; "
+                       "in a 128K launch $6000-$BEFF is read from aux, where the program was swapped "
+                       "to. 'main' and 'aux' are memory as it is now (the agent lives in main "
+                       "$6000-$BEFF), 'lc1'/'lc2' the language card RAM banks ($D000-$FFFF), "
+                       "'snapshot' the raw snapshot. $C000-$CFFF (I/O) is never read. Hi-res page 1 "
+                       "($2000-$3FFF main) gets overwritten by your test previews. Works while the "
+                       "Apple II waits for you, i.e. during a request.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "address": {"type": "integer", "description": "Start address (0-65535)"},
+                "count": {"type": "integer", "description": "Bytes to read (1-1024, default 64)"},
+                "area": {"type": "string", "enum": ["program", "main", "aux", "lc1", "lc2", "snapshot"]},
+            },
+            "required": ["address"],
+        },
+    },
+    {
         "name": "deploy_to_apple",
         "description": "Send a tested program to the user's real Apple II. It loads into memory and "
                        "the Apple II shows a READY screen with the title; the user presses RETURN to "
@@ -291,6 +314,7 @@ TOOL_LABELS = {
     "emulator_input": "PLAYING",
     "emulator_memory": "DEBUGGING",
     "deploy_to_apple": "SENDING TO YOUR APPLE II",
+    "apple_memory": "READING YOUR APPLE II",
 }
 
 
@@ -845,6 +869,7 @@ class AgenticClaude:
             "run_in_emulator": self._tool_run,
             "emulator_input": self._tool_input,
             "emulator_memory": self._tool_memory,
+            "apple_memory": self._tool_apple_memory,
             "deploy_to_apple": self._tool_deploy,
         }.get(block.name)
         if not handler:
@@ -1096,6 +1121,29 @@ class AgenticClaude:
             labels = "\nLabels: " + ", ".join(f"{k}=${v:04X}" for k, v in near)
         self._line(f"* MEMORY ${address:04X}")
         return regs + "\n" + "\n".join(lines) + labels
+
+    def _tool_apple_memory(self, args):
+        from apple_memory import AREAS, AppleMemoryError, hexdump
+        address = self._need(args, "address", int)
+        count = args.get("count", 64)
+        count = min(max(int(count), 1), 1024) if isinstance(count, int) else 64
+        area = str(args.get("area") or "program").lower()
+        if not 0 <= address <= 0xFFFF:
+            raise ToolError("address must be 0-65535.")
+        if area not in AREAS:
+            raise ToolError(f"area must be one of {', '.join(AREAS)}.")
+        count = min(count, 0x10000 - address)
+        if not self.session:
+            raise ToolError("No Apple II is connected right now.")
+        self._line(f"* READING YOUR APPLE II ${address:04X}" + ("" if area == "program" else f" {area.upper()}"))
+        try:
+            data = self.session.read_area(area, address, count)
+        except AppleMemoryError as e:
+            raise ToolError(str(e))
+        note = ""
+        if any(b is None for b in data):
+            note = "\n(-- = not readable there: I/O space, a screen hole, or outside that area)"
+        return f"{area} memory on the real Apple II:\n" + hexdump(address, data) + note
 
     # --- deploy ------------------------------------------------------------
 
