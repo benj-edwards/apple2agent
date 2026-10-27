@@ -86,10 +86,30 @@ PKT_LOAD        = $07           ; addr(2) + bytes
 PKT_DEPLOY      = $08           ; mode(1) + purpose(1)
 PKT_RUN         = $09           ; launch descriptor (see handle_run)
 PKT_SHOW        = $0A           ; 0 = text, 1 = HGR preview
+PKT_PEEK        = $0B           ; bank(1) + addr(2) + count(1): send me memory
+PKT_MEM         = $0C           ; (Apple II -> proxy) status, bank, addr(2), bytes
 
 ; Capability flags added to the INIT packet
 CAP_AUX_RAM     = $08           ; 128K //e (aux memory usable for EXCHANGE)
 CAP_DEPLOY      = $10           ; Understands DEPLOY/LOAD/RUN/SHOW
+CAP_PEEK        = $20           ; Answers PEEK (memory reads for the proxy)
+
+; PEEK banks (what a PEEK address means)
+PEEK_MAIN       = 0             ; main memory as mapped now ($C000-$CFFF refused)
+PEEK_AUX        = 1             ; aux memory $0200-$BFFF
+PEEK_LC2        = 2             ; language card RAM, $D000 bank 2 ($D000-$FFFF)
+PEEK_LC1        = 3             ; language card RAM, $D000 bank 1 ($D000-$FFFF)
+PEEK_SNAP       = 4             ; how the last program left zero page ($000),
+                                ; the stack page ($100) and the text screen
+                                ; ($200: $0400 + 128n, 120 bytes each, n = 0-7)
+PEEK_MAX        = 128           ; bytes per PEEK
+MEM_OK          = 0
+MEM_REFUSED     = 1
+SNAP_SIZE       = $5C0         ; zero page, stack page, 960 bytes of screen
+
+RD80STORE       = $C018         ; bit 7 = 80STORE on
+LCRAM2_READ     = $C080         ; read LC RAM bank 2, writes off
+LCRAM1_READ     = $C088         ; read LC RAM bank 1, writes off
 A2P_VERSION     = 2
 
 DEPLOY_MAIN     = 0             ; LOAD writes main memory
@@ -461,6 +481,214 @@ preview_off:
         sta preview_on
         rts
 
+;-------------------------------------------------------------------------------
+; PEEK: bank(1) + addr(2) + count(1) - the proxy wants to see memory (Claude
+; debugging a program on this machine). Only noted here, inside the
+; callback; the wait loop answers it (send_pending_peek).
+;-------------------------------------------------------------------------------
+handle_peek:
+        lda pkt_data_pos
+        cmp #4
+        bcc @done
+        lda pkt_buffer
+        sta peek_bank
+        lda pkt_buffer+1
+        sta peek_addr
+        lda pkt_buffer+2
+        sta peek_addr+1
+        lda pkt_buffer+3
+        sta peek_count
+        lda #1
+        sta peek_pending
+@done:
+        rts
+
+;===============================================================================
+; Memory reads for the proxy (called from the wait loop, never the callback)
+;===============================================================================
+
+;-------------------------------------------------------------------------------
+; Answer a pending PEEK with a MEM packet: status, bank, addr(2), bytes.
+; Anything it can't read safely is refused (status MEM_REFUSED, no bytes):
+; $C000-$CFFF (reading I/O switches things, the network card among them),
+; aux outside $0200-$BFFF, the language card outside $D000-$FFFF.
+;-------------------------------------------------------------------------------
+send_pending_peek:
+        lda peek_pending
+        bne :+
+        rts
+:       lda #0
+        sta peek_pending
+        lda is_connected
+        bne :+
+        rts
+:
+        ; last = addr + count - 1, within $0000-$FFFF; 1-PEEK_MAX bytes
+        lda peek_count
+        beq @refuse
+        cmp #PEEK_MAX+1
+        bcs @refuse
+        sec
+        sbc #1
+        clc
+        adc peek_addr
+        sta peek_last
+        lda peek_addr+1
+        adc #0
+        sta peek_last+1
+        bcs @refuse
+
+        lda peek_bank
+        cmp #PEEK_MAIN
+        beq @main
+        cmp #PEEK_AUX
+        beq @aux
+        cmp #PEEK_LC2
+        beq @lc
+        cmp #PEEK_LC1
+        beq @lc
+        cmp #PEEK_SNAP
+        beq @snap
+@refuse:
+        lda #MEM_REFUSED
+        sta send_buffer+6
+        lda #0
+        sta peek_count
+        jmp @send
+
+@main:
+        lda peek_last+1         ; all below $C000, or all from $D000 up
+        cmp #$C0
+        bcc @read_main
+        lda peek_addr+1
+        cmp #$D0
+        bcc @refuse
+@read_main:
+        jsr peek_point
+        jsr peek_copy
+        jmp @ok
+
+@aux:
+        lda has_aux_ram
+        beq @refuse
+        lda peek_addr+1
+        cmp #$02
+        bcc @refuse
+        lda peek_last+1
+        cmp #$C0
+        bcs @refuse
+        jsr peek_point
+        ; Reading aux pulls $0200-$BFFF out from under code at $6000, so
+        ; the loop runs from the stack page (like the launch blob)
+        ldx #aux_peek_image_end - aux_peek_image - 1
+:       lda aux_peek_image,x
+        sta aux_peek_go,x
+        dex
+        bpl :-
+        lda peek_count
+        sta aux_peek_cpy+1
+        jsr aux_peek_go
+        jmp @ok
+
+@lc:
+        lda peek_addr+1
+        cmp #$D0
+        bcc @refuse
+        jsr peek_point
+        lda peek_bank
+        cmp #PEEK_LC1
+        beq :+
+        lda LCRAM2_READ
+        jmp @lc_read
+:       lda LCRAM1_READ
+@lc_read:
+        jsr peek_copy
+        lda LCRAM_ROM           ; back to the ROM the agent calls
+        jmp @ok
+
+@snap:
+        lda peek_last+1         ; last < SNAP_SIZE
+        cmp #>SNAP_SIZE
+        bcc @snap_ok
+        bne @snap_no
+        lda peek_last
+        cmp #<SNAP_SIZE
+        bcc @snap_ok
+@snap_no:
+        jmp @refuse
+@snap_ok:
+        clc
+        lda peek_addr
+        adc #<snap_buf
+        sta XC_PTR
+        lda peek_addr+1
+        adc #>snap_buf
+        sta XC_PTR+1
+        jsr peek_copy
+
+@ok:
+        lda #MEM_OK
+        sta send_buffer+6
+@send:
+        lda peek_count          ; the checksum goes after header + 4 + bytes
+        clc
+        adc #10
+        sta peek_total
+        lda #A2P_MAGIC_0
+        sta send_buffer
+        lda #A2P_MAGIC_1
+        sta send_buffer+1
+        lda #PKT_MEM
+        sta send_buffer+2
+        lda peek_count          ; length = status, bank, addr(2) + bytes
+        clc
+        adc #4
+        sta send_buffer+3
+        lda #0
+        sta send_buffer+4
+        lda tx_seq
+        sta send_buffer+5
+        inc tx_seq
+        lda peek_bank
+        sta send_buffer+7
+        lda peek_addr
+        sta send_buffer+8
+        lda peek_addr+1
+        sta send_buffer+9
+        ; Checksum: XOR of type through the last data byte
+        lda #0
+        ldx #2
+@sum:
+        eor send_buffer,x
+        inx
+        cpx peek_total
+        bcc @sum
+        sta send_buffer,x
+        inx
+        stx tcp_send_data_len
+        lda #0
+        sta tcp_send_data_len+1
+        ldax #send_buffer
+        jmp tcp_send
+
+; XC_PTR = peek_addr
+peek_point:
+        lda peek_addr
+        sta XC_PTR
+        lda peek_addr+1
+        sta XC_PTR+1
+        rts
+
+; peek_count bytes from (XC_PTR) into the packet
+peek_copy:
+        ldy #0
+:       lda (XC_PTR),y
+        sta send_buffer+10,y
+        iny
+        cpy peek_count
+        bne :-
+        rts
+
 ;===============================================================================
 ; READY prompt and launch
 ;===============================================================================
@@ -781,6 +1009,21 @@ copy_blob:
 ;-------------------------------------------------------------------------------
 agent_xreturn:
         cld
+        ; Snapshot zero page and the stack page before the blob uses them
+        ; (the proxy reads them after a crash: the registers the ROM saved,
+        ; return addresses). Writes go to aux, where the agent's image - and
+        ; snap_buf - waits; the swap brings it home.
+        sta RAMWRTON
+        ldx #0
+@snap:
+        lda $00,x
+        sta snap_zp,x
+        lda $0100,x
+        sta snap_stack,x
+        inx
+        bne @snap
+        lda #1
+        sta snap_taken
         ldx #$FF
         txs
         sta STORE80OFF          ; $0400/$2000 must follow RAMRD/RAMWRT
@@ -807,10 +1050,25 @@ agent_xreturn:
 ;-------------------------------------------------------------------------------
 agent_reentry:
         cld
-        ldx #$FF
-        txs
         sta RAMRDOFF
         sta RAMWRTOFF
+        ; Zero page and the stack page as the program left them, before the
+        ; first push (EXCHANGE: agent_xreturn already took them)
+        lda snap_taken
+        bne @snapped
+        ldx #0
+@snap:
+        lda $00,x
+        sta snap_zp,x
+        lda $0100,x
+        sta snap_stack,x
+        inx
+        bne @snap
+@snapped:
+        lda #0
+        sta snap_taken
+        ldx #$FF
+        txs
         sta SETSTDZP
         sta SETSLOTCXROM        ; the BRK path leaves internal $Cxxx ROM in
         sta SETINTC3ROM
@@ -819,6 +1077,38 @@ agent_reentry:
         lda TXTPAGE1
         lda MIXCLR
         lda LORES
+        ; ...and the program's text screen, before the agent draws over it:
+        ; the 960 bytes on show, eight groups of 120 at $0400 + 128n (rows
+        ; n, n+8 and n+16), without the holes between them
+        lda #<$0400
+        sta XC_PTR
+        lda #>$0400
+        sta XC_PTR+1
+        lda #<snap_screen
+        sta dst_ptr
+        lda #>snap_screen
+        sta dst_ptr+1
+        ldx #8
+@screen:
+        ldy #119
+:       lda (XC_PTR),y
+        sta (dst_ptr),y
+        dey
+        bpl :-
+        clc
+        lda XC_PTR
+        adc #128
+        sta XC_PTR
+        bcc :+
+        inc XC_PTR+1
+:       clc
+        lda dst_ptr
+        adc #120
+        sta dst_ptr
+        bcc :+
+        inc dst_ptr+1
+:       dex
+        bne @screen
         lda #0
         sta WNDLFT
         sta WNDTOP
@@ -1086,6 +1376,35 @@ blob_entry:
 blob_image_end:
 
 ;-------------------------------------------------------------------------------
+; Aux memory reader for send_pending_peek, run from $0100 (copied there):
+; with RAMRD on the CPU reads $0200-$BFFF from aux, code included, but the
+; stack page stays main. 80STORE is switched off meanwhile (it would send
+; $0400-$07FF reads by PAGE2 instead) and back on if it was on.
+;-------------------------------------------------------------------------------
+aux_peek_image:
+        .org $0100
+aux_peek_go:
+        ldx RD80STORE
+        sta STORE80OFF
+        sta RAMRDON
+        ldy #0
+aux_peek_loop:
+        lda (XC_PTR),y
+        sta send_buffer+10,y
+        iny
+aux_peek_cpy:
+        cpy #$00                ; patched: byte count
+        bne aux_peek_loop
+        sta RAMRDOFF
+        txa
+        bpl aux_peek_done
+        sta STORE80ON
+aux_peek_done:
+        rts
+        .reloc
+aux_peek_image_end:
+
+;-------------------------------------------------------------------------------
 ; Page 3 code copied to $03C8: BRK stub, a hole for RETURN_ENTRY, KSW hook.
 ;
 ; The hook can't use CURLIN to spot the ] prompt (Applesoft only sets it to
@@ -1181,3 +1500,18 @@ preview_on:        .res 1       ; HGR preview showing
 prefill_input:     .res 1       ; input_buffer holds text for AGENT>
 config_shadow:     .res CONFIG_SIZE
 run_desc:          .res RUN_DESC_SIZE
+
+; Memory reads for the proxy
+peek_pending:      .res 1       ; a PEEK waits for an answer
+peek_bank:         .res 1
+peek_addr:         .res 2
+peek_count:        .res 1
+peek_last:         .res 2       ; last address asked for
+peek_total:        .res 1       ; offset of the MEM packet's checksum
+
+; How the last program left zero page, the stack page and the text screen
+snap_taken:        .res 1       ; EXCHANGE return already took zero page + stack
+snap_buf:          .res SNAP_SIZE
+snap_zp            = snap_buf
+snap_stack         = snap_buf + $100
+snap_screen        = snap_buf + $200

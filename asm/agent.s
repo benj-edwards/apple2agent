@@ -1767,7 +1767,6 @@ send_chat:
         sta got_code
         sta code_offset
         sta code_offset+1
-        sta pending_ack_count
         sta in_callback
         sta rx_any
         lda #<BASIC_START
@@ -2108,7 +2107,7 @@ send_init_packet:
         beq @no_aux
         lda #CAP_AUX_RAM
 @no_aux:
-        ora #CAP_DEPLOY
+        ora #CAP_DEPLOY | CAP_PEEK
         ora col_mode
         sta send_buffer+6
 
@@ -2318,7 +2317,6 @@ receive_response:
         sta got_code
         sta code_offset
         sta code_offset+1
-        sta pending_ack_count
         sta in_callback
 
         ; Set destination for code injection
@@ -2348,8 +2346,8 @@ receive_response_no_init:
         jsr ip65_process
         jsr ip65_process
 
-        ; Send any pending ACKs (after callback returns)
-        jsr send_pending_acks
+        ; Answer a memory read the proxy asked for (not from the callback)
+        jsr send_pending_peek
 
         ; Check for completion
         lda response_done
@@ -2959,15 +2957,6 @@ process_packet:
         lda tcp_rx_count+1
         sta rx_at_packet+1
 
-        ; Queue ACK for later (don't send from callback)
-        ldx pending_ack_count
-        cpx #8               ; Max 8 pending ACKs
-        bcs @skip_queue
-        lda pkt_seq
-        sta pending_acks,x
-        inc pending_ack_count
-@skip_queue:
-
         ; Dispatch by type
         lda pkt_type
 
@@ -2989,8 +2978,12 @@ process_packet:
         beq @handle_run
         cmp #PKT_SHOW
         beq @handle_show
+        cmp #PKT_PEEK
+        beq @handle_peek
         rts
 
+@handle_peek:
+        jmp handle_peek
 @handle_load:
         jmp handle_load
 @handle_deploy:
@@ -3246,90 +3239,6 @@ handle_error_msg:
         jsr VTAB
         lda status_save_ch
         sta CH
-        rts
-
-;-------------------------------------------------------------------------------
-; Send pending ACKs (called after recv_callback returns)
-; CRITICAL: Build all ACKs into buffer first, then send once to avoid
-; feedback loop where tcp_send triggers recv_callback which queues more ACKs
-;-------------------------------------------------------------------------------
-send_pending_acks:
-        ; ACK sending disabled - tcp_send during receive loop causes
-        ; ip65 buffer issues and packet loss. Heartbeat thread on proxy
-        ; side keeps the TCP connection alive instead.
-        rts
-
-        lda pending_ack_count
-        beq @done            ; No ACKs pending
-
-        ; Save count and clear immediately to prevent re-entry issues
-        sta ack_batch_count
-        lda #0
-        sta pending_ack_count
-
-        ; Build all ACK packets into ack_batch_buffer
-        ; Each ACK is 8 bytes: A2 05 01 00 00 seq checksum
-        lda #0
-        sta ack_batch_pos    ; Offset into buffer
-
-        ldx #0               ; Index into pending_acks
-@build_loop:
-        cpx ack_batch_count
-        bcs @send_batch
-
-        ; Get the seq number to ACK
-        lda pending_acks,x
-        sta ack_seq_temp
-
-        ; Build ACK packet at current position
-        ldy ack_batch_pos
-
-        lda #A2P_MAGIC_0
-        sta ack_batch_buffer,y
-        iny
-        lda #A2P_MAGIC_1
-        sta ack_batch_buffer,y
-        iny
-        lda #PKT_ACK
-        sta ack_batch_buffer,y
-        iny
-        lda #1               ; Len = 1
-        sta ack_batch_buffer,y
-        iny
-        lda #0               ; Len high
-        sta ack_batch_buffer,y
-        iny
-        lda #0               ; Seq (ACK packets use seq 0)
-        sta ack_batch_buffer,y
-        iny
-        lda ack_seq_temp     ; Data = seq being ACKed
-        sta ack_batch_buffer,y
-        iny
-
-        ; Checksum: XOR of type, len_lo, len_hi, seq, data
-        lda #PKT_ACK
-        eor #1               ; len_lo
-        eor #0               ; len_hi
-        eor #0               ; seq
-        eor ack_seq_temp     ; data
-        sta ack_batch_buffer,y
-        iny
-
-        sty ack_batch_pos    ; Update position
-        inx
-        jmp @build_loop
-
-@send_batch:
-        ; Send all ACKs in one tcp_send call
-        lda ack_batch_pos
-        beq @done
-        sta tcp_send_data_len
-        lda #0
-        sta tcp_send_data_len+1
-        ldax #ack_batch_buffer
-        jsr tcp_send
-
-@done:
         rts
 
 ;-------------------------------------------------------------------------------
@@ -4338,14 +4247,6 @@ recv_pkt_count:    .res 1       ; Count of callback invocations (debug)
 detected_error:    .res 1       ; Non-zero if error was detected
 detected_err_code: .res 1       ; Error code (0-255)
 detected_err_line: .res 2       ; Line number where error occurred
-
-; Deferred ACK handling (avoid tcp_send during recv_callback)
-pending_ack_count: .res 1       ; Number of pending ACKs
-pending_acks:      .res 8       ; Sequence numbers to ACK
-ack_seq_temp:      .res 1       ; Temp for send_ack_for_seq
-ack_batch_count:   .res 1       ; Number of ACKs to send in batch
-ack_batch_pos:     .res 1       ; Current position in batch buffer
-ack_batch_buffer:  .res 64      ; Buffer for up to 8 ACK packets (8 bytes each)
 
 ; ProDOS I/O buffer (must be page-aligned, 1024 bytes)
 ; Placed in separate IOBUF segment to ensure alignment
