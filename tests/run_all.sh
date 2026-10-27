@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 PY=.venv/bin/python
 status=0
 run() { echo "=== $*"; "$@" || status=1; }
-run $PY -m pytest -q tests/test_protocol.py tests/test_stream_display.py tests/test_build_contract.py tests/test_deploy.py tests/test_resync.py tests/test_memory.py
+run $PY -m pytest -q tests/test_protocol.py tests/test_stream_display.py tests/test_build_contract.py tests/test_deploy.py tests/test_resync.py tests/test_memory.py tests/test_session.py
 run $PY tests/e2e_display.py
 run $PY tests/e2e_setup.py
 run $PY tests/e2e_agent.py

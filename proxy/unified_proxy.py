@@ -507,6 +507,11 @@ class AppleIISession:
                 agent = AgenticClaude(session=self, mcp_call=self.mcp_call)
                 self.proxy.agentic_claude = agent
                 print("[Session] Agent created")
+                if agent.load_session(SESSION_FILE):
+                    print(f"[Session] Picked up the saved session: {len(agent.conversation)} messages, "
+                          f"{len(agent.deploy_history)} programs")
+                    if agent.conversation:
+                        self._send_status("SESSION RESUMED")
             else:
                 agent.session = self
                 if agent.conversation:
@@ -545,6 +550,7 @@ class AppleIISession:
 
         if message.startswith('/'):
             self._handle_command(message)
+            self._save_session()
             return
 
         self.bytes_sent = 0
@@ -567,6 +573,11 @@ class AppleIISession:
 
     def _agent(self) -> Optional[AgenticClaude]:
         return self.proxy.agentic_claude if self.proxy else None
+
+    def _save_session(self):
+        agent = self._agent()
+        if agent:
+            agent.save_session(SESSION_FILE)
 
     def _handle_command(self, cmd: str):
         """Handle slash commands."""
@@ -1104,6 +1115,7 @@ class AppleIISession:
                 except Exception as e:
                     print(f"[Session] resend after resync failed: {e!r}")
             target.send_done()
+            target._save_session()
 
 
 # Test proxies get their own directory so they never touch the real one's
@@ -1111,6 +1123,13 @@ class AppleIISession:
 CONTROL_DIR = os.environ.get('APPLE2_PROXY_CONTROL_DIR', '/tmp/claude')
 PID_FILE = f'{CONTROL_DIR}/proxy.pid'
 SHUTDOWN_FILE = f'{CONTROL_DIR}/proxy_shutdown'
+
+# The conversation and the programs sent survive a restart: saved after every
+# request and command, loaded when the agent starts. A test proxy (its own
+# control dir) keeps its own, so it can never pick up or overwrite the real one.
+SESSION_FILE = os.environ.get("APPLE2_SESSION_FILE") or (
+    f"{CONTROL_DIR}/agent_session.pkl" if os.environ.get("APPLE2_PROXY_CONTROL_DIR")
+    else str(Path(__file__).resolve().parent.parent / "session" / "agent_session.pkl"))
 
 # The Apple II broadcasts DISCOVERY_ASK to this UDP port at boot; the answer
 # carries our TCP port and its source address tells it where we are, so no

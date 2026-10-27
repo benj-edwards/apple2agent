@@ -22,6 +22,7 @@ The proxy session (unified_proxy.AppleIISession) supplies the Apple II side:
 import base64
 import json
 import os
+import pickle
 import re
 import shutil
 import socket
@@ -470,6 +471,39 @@ class AgenticClaude:
 
     def clear_custom_prompt(self):
         self.custom_prompt = None
+
+    # --- surviving a proxy restart -----------------------------------------
+    SESSION_KEYS = ("conversation", "deploy_history", "custom_prompt", "effort")
+
+    def save_session(self, path: str):
+        """Keep the conversation and the programs sent (for /UNDO) on disk.
+        Atomic, and never raises: losing a save must not stop a request."""
+        try:
+            state = {k: getattr(self, k, None) for k in self.SESSION_KEYS}
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                pickle.dump(state, f)
+            os.replace(tmp, path)
+        except Exception as e:
+            print(f"[Agent] couldn't save the session: {e!r}")
+
+    def load_session(self, path: str) -> bool:
+        """Pick up a saved session; anything wrong with it = start fresh."""
+        try:
+            with open(path, "rb") as f:
+                state = pickle.load(f)
+            if not isinstance(state, dict) or not isinstance(state.get("conversation"), list):
+                raise ValueError("not a saved session")
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            print(f"[Agent] couldn't load the saved session ({e!r}), starting fresh")
+            return False
+        for k in self.SESSION_KEYS:
+            if state.get(k) is not None:
+                setattr(self, k, state[k])
+        return True
 
     def clear_conversation(self):
         self.conversation = []

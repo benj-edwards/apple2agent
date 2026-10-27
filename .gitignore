@@ -57,6 +57,9 @@ tools/ac.jar
 # The proxy's stall reports from the Apple II
 logs/
 
+# The proxy's saved conversation (survives restarts)
+session/
+
 # Scratch files
 programs/current.bas
 
