@@ -354,6 +354,7 @@ tools/prodos_disk.py     # Reference library (not used by CLI)
 | `proxy/emulator_bridge.py` | **Test harness** - launches programs like the real Apple II, observes, screenshots |
 | `proxy/unified_proxy.py` | Proxy: sessions, commands, DEPLOY/LOAD/RUN/SHOW senders |
 | `proxy/a2p_protocol.py` | Wire protocol |
+| `proxy/apple_memory.py` | Reading the real Apple II's memory: "program" memory map, crash report, hex dump |
 | `asm/agent.s` | Apple II client: UI, TCP, packets |
 | `asm/agent_deploy.s` | **Deploy/launch/return**: LOAD staging, READY prompt, EXCHANGE blob, page-3 hooks, reentry |
 | `asm/agent_screen.s` | The agent's screen routines (`vid80_out`, `clear_eol`, `clear_screen`, `read_key`, `text40`): 80 columns without the firmware. Agent UI code calls these, never `CLREOL`/`HOME`/`RDKEY` directly. NB `VTAB` in agent.s is the ROM's TABV: it sets CV from A |
@@ -365,7 +366,7 @@ tools/prodos_disk.py     # Reference library (not used by CLI)
 
 ## Commands
 
-Handled on the Apple II: `/RUN`, `/EXIT` (`/SUSPEND`, `/QUIT`), `/SETIP`, `/PORT`, `/IP`, `/SAVE`, `/LIST`, `/CODE`, `/CLEAR` (screen), `/MORE`, `/DISPLAY` and `/MODEL` (also forwarded), `/RESET` (forwarded). Matching is whole-word; **anything else goes to the proxy**: `/HELP`, `/UNDO`, `/VERSIONS`, `/SEND <FILE>`, `/EFFORT`, `/LIMIT`, `/PROMPT`, `/AGENT`, `/CHAT`.
+Handled on the Apple II: `/RUN`, `/EXIT` (`/SUSPEND`, `/QUIT`), `/SETIP`, `/PORT`, `/IP`, `/SAVE`, `/LIST`, `/CODE`, `/CLEAR` (screen), `/MORE`, `/DISPLAY` and `/MODEL` (also forwarded), `/RESET` (forwarded). Matching is whole-word; **anything else goes to the proxy**: `/HELP`, `/UNDO`, `/VERSIONS`, `/SEND <FILE>`, `/PEEK <ADDR> [N] [AREA]`, `/EFFORT`, `/LIMIT`, `/PROMPT`, `/AGENT`, `/CHAT`.
 
 Sent by the Apple II itself: `/STOP` (ESC while waiting; a second ESC stops waiting) and `/RERUN` (`/RUN` of machine code that reaches `$6000`+, or any RESIDENT machine code: a fresh copy, run on arrival). ESC at `AGENT>` clears the line. `/EXIT` leaves a plain `]` prompt; ESC there, `&` and Ctrl-Y all land on RETURN_ENTRY.
 
@@ -392,6 +393,16 @@ WELCOME BACK!                   -> /RUN plays again, or ask for changes
 | 0x08 | DEPLOY | mode (0 main, 1 aux) + purpose (0 program, 1 preview) |
 | 0x09 | RUN | descriptor: kind, start, prgend, lomem, himem, mode, lo/hi page, name |
 | 0x0A | SHOW | 0 text, 1 HGR preview |
+| 0x0B | PEEK | bank (0 main, 1 aux, 2 LC bank 2, 3 LC bank 1, 4 snapshot) + addr(2) + count (1-128) |
+| 0x0C | MEM | (Apple II -> proxy) status (0 ok, 1 refused) + bank + addr(2) + bytes |
+
+### Memory reads and the crash snapshot
+
+- Every return from a program (`agent_xreturn` / `agent_reentry`) first copies zero page and the stack page, then the text screen (960 bytes: eight 120-byte groups at `$0400 + 128n`), into `snap_buf` before the agent's own code touches them. EXCHANGE returns take zero page and the stack in `agent_xreturn` (writes to aux, where the agent image waits) because the blob uses both.
+- After a BRK the //e ROM leaves A, X, Y, P, S at `$45-$49` and the BRK address + 2 at `$3A/$3B`; the stack is from S+1.
+- The client answers PEEK from its wait loop (`send_pending_peek`), never inside the TCP callback, so reads work while it waits for a reply. It refuses `$C000-$CFFF` (reading I/O switches things, the Uthernet included), aux outside `$0200-$BFFF`, LC outside `$D000-$FFFF`. Aux is read by a small routine copied to `$0100` (RAMRD would pull code at `$6000` out from under the CPU), with 80STORE off meanwhile. CAP_PEEK (`$20`) in INIT says it can.
+- Proxy: `session.read_memory()` / `read_area()` (`proxy/apple_memory.py` maps "program" memory: snapshot for zero page, stack and screen; aux for `$6000-$BEFF` after an EXCHANGE launch). 3 s per 128 bytes, one retry, then `AppleMemoryError` - never a hang. A `FIX:` request gets `apple_memory.crash_report()` appended; Claude has the `apple_memory` tool; `/PEEK ADDR [N] [AREA]` shows memory on the Apple II.
+- The client's variables end just below the 1K ProDOS buffer at `$BB00` (about 150 bytes spare): watch `ld65` for an IOBUF overflow.
 
 ## Build
 

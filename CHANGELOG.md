@@ -2,6 +2,19 @@
 
 All notable changes to the Apple II Agent project.
 
+## [2.2] - 2026-10-27 - Claude can look inside the real Apple II
+
+### Added
+
+- **Crash reports from the real machine.** Every time a program ends, the agent keeps a snapshot of zero page, the stack page and the text screen as the program left them, taken before its own code overwrites them. A `FIX:` request now carries a crash report built from it: the registers the //e ROM saved at the BRK, the crash address, the stack from S+1, zero page and the screen (for an Applesoft error, the line in progress and the error code instead of registers).
+- **Claude can read the Apple II's memory** (`apple_memory` tool): main, aux, both language card RAM banks, the snapshot, or "program" memory - memory as the last program left it, wherever a 128K launch swapped it. New packets PEEK (proxy -> Apple II) and MEM (the answer), capability CAP_PEEK. The client answers from its wait loop, so reads work whenever it waits for a reply. It never reads `$C000-$CFFF` (I/O). Aux is read by a routine in the stack page, like the launch blob, with 80STORE off meanwhile. Each read times out after 3 s (one retry), so a busy or older Apple II is reported, never waited on.
+- **`/PEEK ADDR [COUNT] [MAIN|AUX|LC1|LC2|SNAPSHOT]`** shows memory on the Apple II itself (program memory by default).
+- Tests: `test_memory.py` (the map, the report, PEEK/MEM with a fake Apple II: chunks, a lost answer, silence, refusal, an older client), `e2e_memory.py` (17 checks against the real client; `run_all.sh` also runs it over the flaky-bus settings).
+
+### Changed
+
+- The client's unused ACK queue and its buffer are gone (ACKs have been off since February), which makes room for the snapshot. AGENT.SYSTEM is 17,095 bytes.
+
 ## [2.1] - 2026-10-22 - Getting ready for real hardware
 
 The first boots on a real //e (Floppy Emu) crashed into the monitor at `2002-`: ProDOS started, then jumped into an empty AGENT.SYSTEM. The cause was the ProDOS 2.4 kernel (the first 2.4 release): the stock 2.4 disk crashes that machine too, while ProDOS 1.9 and 2.0.3 disks boot. The agent disk is now built from the ProDOS 1.9 disk that booted there in January, and **the agent boots on the real //e, finds the proxy and talks to Claude**. Along the way a reviewer and a much more realistic emulator turned up a list of real-hardware bugs.

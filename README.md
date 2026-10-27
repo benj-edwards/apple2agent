@@ -58,6 +58,7 @@ An Apple II with a [Uthernet II](http://a2retrosystems.com/products.htm) Etherne
 - **6502 assembly**: ca65 syntax, any load address from `$0800`, 65C02 opcodes allowed on an enhanced //e.
 - **Always a way back**: ESC in the program, ESC at the `]` prompt, `&`, Ctrl-Y, Ctrl-Reset, or a crash into BRK all return to `AGENT>` with your conversation intact.
 - **Iterate**: "make the aliens faster", "add a high score". Claude remembers the program. `/RUN` plays it again and `/UNDO` brings back the previous version.
+- **Debugging on the real machine**: when a program ends, the agent keeps a snapshot of zero page, the stack and the screen as the program left them. A `FIX:` request carries a crash report built from it (the registers at a BRK, the stack, the screen), and Claude can read any other part of the Apple II's memory while it works. `/PEEK` shows memory on the Apple II itself.
 
 ## Requirements
 
@@ -118,6 +119,7 @@ While Claude works, **ESC** asks it to stop; ESC again stops waiting.
 | `/UNDO` | Bring back the previous program |
 | `/VERSIONS` | Programs sent this session |
 | `/SEND <FILE>` | Send a program from the proxy's `programs/` folder as is |
+| `/PEEK <ADDR> [N] [AREA]` | Show the Apple II's memory: the program as it left it (default), `MAIN`, `AUX`, `LC1`, `LC2` or `SNAPSHOT` |
 | `/RESET` | Forget the conversation, start fresh |
 | `/MODEL O\|S\|H` | Opus 5.5 (default), Sonnet 5.5, Haiku 5.5 |
 | `/EFFORT LOW\|MEDIUM\|HIGH\|XHIGH\|MAX` | How hard Claude thinks (default medium) |
@@ -236,6 +238,8 @@ Packets are `'A2' type len(2) seq data... checksum` over TCP.
 | 0x08 | DEPLOY | proxy → Apple | Start a transfer: main or aux, program or preview |
 | 0x09 | RUN | proxy → Apple | Launch descriptor; the Apple shows READY |
 | 0x0A | SHOW | proxy → Apple | Text or HGR preview |
+| 0x0B | PEEK | proxy → Apple | Read memory: bank, address, count (up to 128) |
+| 0x0C | MEM | Apple → proxy | The bytes, or a refusal (it never reads I/O at `$C000-$CFFF`) |
 
 ## Building from Source
 
