@@ -3882,7 +3882,7 @@ print_decimal:
         .segment "RODATA"
 
 msg_banner:
-        .byte "APPLE II AGENT V2.0", 0
+        .byte "APPLE II AGENT V2.2", 0
 
 msg_40col:
         .byte "40-COLUMN UPPERCASE", 0
