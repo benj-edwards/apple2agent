@@ -41,9 +41,12 @@ SPKR    = $C030
 
 start:
         jsr buildrows
+        jsr buildcur
         lda #0
         sta hisc
         sta hisc+1
+        sta curvis
+        jsr initmouse
 title:
         jsr hgron
         jsr clrtext
@@ -70,12 +73,19 @@ title:
         PRINTINV 20,10,t1
         PRINTAT 21,0,t2
         PRINTAT 22,0,t3
-        PRINTAT 23,3,t4
+        PRINTAT 23,0,t4
         lda KSTRB
 @w:     inc seed
         bne @w2
         inc seed+1
-@w2:    lda KBD
+@w2:    lda hasmouse
+        beq @w3
+        jsr readm
+        lda mstat
+        and #$C0
+        cmp #$80
+        beq @go
+@w3:    lda KBD
         bpl @w
         sta KSTRB
         cmp #$9B
@@ -87,6 +97,8 @@ title:
         inc seed
 
 newdeal:
+        lda #0
+        sta curvis
         jsr shuffle
         ldx #27
 @t:     lda deck,x
@@ -124,14 +136,39 @@ newdeal:
         jsr drawpiles
         jsr checkstate
         jsr drawstatus
-        PRINTAT 22,2,h1
-        PRINTAT 23,2,h2
+        PRINTAT 22,1,h1
+        PRINTAT 23,0,h2
         lda KSTRB
 
 mainloop:
-        lda KBD
-        bpl mainloop
-        sta KSTRB
+        jsr showcur
+@poll:  lda KBD
+        bmi @key
+        lda hasmouse
+        beq @poll
+        jsr readm
+        lda mstat
+        and #$C0
+        cmp #$80
+        bne @nc
+        jsr hidecur
+        jmp click
+@nc:    lda mx
+        cmp dmx
+        bne @mv
+        lda mx+1
+        cmp dmx+1
+        bne @mv
+        lda my
+        cmp dmy
+        beq @poll
+@mv:    jsr hidecur
+        jsr showcur
+        jmp @poll
+@key:   sta KSTRB
+        pha
+        jsr hidecur
+        pla
         cmp #$9B
         bne @k1
         jmp quit
@@ -157,7 +194,12 @@ mainloop:
         jmp newdeal
 
 quit:
-        sta $C051
+        lda hasmouse
+        beq @q
+        lda #0
+        ldy #$12
+        jsr mcall
+@q:     sta $C051
         sta $C054
         jsr $FC58
         rts
@@ -278,6 +320,475 @@ kdraw:
         beq @end
         jsr sndend
 @end:   jmp mainloop
+
+; ---------- mouse ----------
+MP      = $FA
+CURP    = $FC
+
+; Y = firmware offset, A = param
+mcall:  sta mparm
+        lda #0
+        sta MP
+        lda mcn
+        sta MP+1
+        sta mvec+1
+        lda (MP),y
+        sta mvec
+        lda mparm
+        ldx mcn
+        ldy mn0
+        php
+        sei
+        jsr @j
+        plp
+        rts
+@j:     jmp (mvec)
+
+FAKE    = 0
+initmouse:
+.if FAKE
+        lda #1
+        sta hasmouse
+        lda #0
+        sta fk
+        sta fk+1
+        rts
+fk:     .res 2
+fakerd: inc fk
+        bne @a
+        inc fk+1
+@a:     lda #107
+        sta mx
+        lda #0
+        sta mx+1
+        sta mstat
+        lda #110
+        sta my
+        lda fk+1
+        cmp #$80
+        bne @b
+        lda fk
+        bne @b
+        lda #$80
+        sta mstat
+@b:     rts
+.endif
+        sta $C006       ; slot ROMs visible
+        lda #0
+        sta hasmouse
+        ldx #7
+@s:     jsr chkslot
+        beq @fnd
+        dex
+        bne @s
+        rts
+@fnd:   stx mslot
+        lda MP+1
+        sta mcn
+        txa
+        asl
+        asl
+        asl
+        asl
+        sta mn0
+        lda #1
+        sta hasmouse
+        lda #0
+        ldy #$19        ; INITMOUSE
+        jsr mcall
+        lda #1
+        ldy #$12        ; SETMOUSE passive
+        jsr mcall
+        lda #0
+        sta $0478
+        sta $0578
+        lda #<279
+        sta $04F8
+        lda #>279
+        sta $05F8
+        lda #0
+        ldy #$17        ; CLAMP X
+        jsr mcall
+        lda #0
+        sta $0478
+        sta $0578
+        sta $05F8
+        lda #159
+        sta $04F8
+        lda #1
+        ldy #$17        ; CLAMP Y
+        jsr mcall
+        ldx mslot
+        lda #140
+        sta $0478,x
+        lda #0
+        sta $0578,x
+        sta $05F8,x
+        lda #80
+        sta $04F8,x
+        ldy #$16        ; POSMOUSE
+        jsr mcall
+        jsr readm
+        rts
+
+; X = slot -> Z set if mouse card
+chkslot:
+        txa
+        ora #$C0
+        sta MP+1
+        lda #0
+        sta MP
+        ldy #5
+        lda (MP),y
+        cmp #$38
+        bne @x
+        ldy #7
+        lda (MP),y
+        cmp #$18
+        bne @x
+        ldy #$0B
+        lda (MP),y
+        cmp #$01
+        bne @x
+        ldy #$0C
+        lda (MP),y
+        cmp #$20
+@x:     rts
+
+readm:
+.if FAKE
+        jmp fakerd
+.endif
+        ldy #$14        ; READMOUSE
+        jsr mcall
+        ldx mslot
+        lda $0478,x
+        sta mx
+        lda $0578,x
+        sta mx+1
+        lda $04F8,x
+        sta my
+        lda $0778,x
+        sta mstat
+        lda mx+1
+        beq @ok
+        cmp #2
+        bcs @fix
+        lda mx
+        cmp #24
+        bcc @ok
+@fix:   lda #<279
+        sta mx
+        lda #1
+        sta mx+1
+@ok:    lda my
+        cmp #160
+        bcc @k
+        lda #159
+        sta my
+@k:     rts
+
+; mt,mt2 / 7 -> A = quotient, mt = remainder
+div7:   lda #0
+        sta mq
+@l:     lda mt2
+        bne @s
+        lda mt
+        cmp #7
+        bcc @d
+@s:     lda mt
+        sec
+        sbc #7
+        sta mt
+        lda mt2
+        sbc #0
+        sta mt2
+        inc mq
+        jmp @l
+@d:     lda mq
+        rts
+
+; build 7 pre-shifted cursor images: per shift 51 shape + 51 white
+buildcur:
+        lda #<curtab
+        sta CURP
+        lda #>curtab
+        sta CURP+1
+        lda #0
+        sta bsh
+@sh:    ldx #0
+@r:     stx brow
+        txa
+        asl
+        tay
+        lda curshp,y
+        sta p0
+        lda curshp+1,y
+        sta p1
+        jsr shsplit
+        lda brow
+        asl
+        adc brow
+        tay
+        jsr st3
+        ldx brow
+        txa
+        asl
+        tay
+        lda curwht,y
+        sta p0
+        lda curwht+1,y
+        sta p1
+        jsr shsplit
+        lda brow
+        asl
+        adc brow
+        clc
+        adc #51
+        tay
+        jsr st3
+        ldx brow
+        inx
+        cpx #17
+        bne @r
+        lda CURP
+        clc
+        adc #102
+        sta CURP
+        bcc @c
+        inc CURP+1
+@c:     inc bsh
+        lda bsh
+        cmp #7
+        bne @sh
+        rts
+st3:    lda c0
+        sta (CURP),y
+        iny
+        lda c1
+        sta (CURP),y
+        iny
+        lda c2
+        sta (CURP),y
+        rts
+shsplit:
+        lda #0
+        sta p2
+        ldx bsh
+        beq @d
+@l:     asl p0
+        rol p1
+        rol p2
+        dex
+        bne @l
+@d:     lda p0
+        and #$7F
+        sta c0
+        lda p0
+        asl
+        lda p1
+        rol
+        and #$7F
+        sta c1
+        lda p1
+        sta mt
+        lda p2
+        asl mt
+        rol
+        asl mt
+        rol
+        and #$7F
+        sta c2
+        rts
+
+; set PTR for cursor row crow; Z clear if off screen (carry set)
+currow: lda dmy
+        clc
+        adc crow
+        cmp #192
+        bcs @x
+        tax
+        lda rowlo,x
+        clc
+        adc dbc
+        sta PTR
+        lda rowhi,x
+        adc #0
+        sta PTR+1
+        lda crow
+        asl
+        adc crow
+        sta cidx
+        lda #0
+        sta ck
+        clc
+@x:     rts
+
+showcur:
+        lda curvis
+        beq @a
+        rts
+@a:     lda hasmouse
+        bne @go
+        rts
+@go:    lda mx
+        sta dmx
+        sta mt
+        lda mx+1
+        sta dmx+1
+        sta mt2
+        lda my
+        sta dmy
+        jsr div7
+        sta dbc
+        lda #<curtab
+        sta CURP
+        lda #>curtab
+        sta CURP+1
+        ldx mt
+        beq @cp
+@ca:    lda CURP
+        clc
+        adc #102
+        sta CURP
+        bcc @cb
+        inc CURP+1
+@cb:    dex
+        bne @ca
+@cp:    lda #0
+        sta crow
+@row:   jsr currow
+        bcs @done
+@b:     lda dbc
+        clc
+        adc ck
+        cmp #40
+        bcs @nb
+        ldy ck
+        lda (PTR),y
+        ldx cidx
+        sta cursave,x
+        sta mt
+        ldy cidx
+        lda (CURP),y
+        eor #$FF
+        and mt
+        sta mt
+        tya
+        clc
+        adc #51
+        tay
+        lda (CURP),y
+        ora mt
+        ldy ck
+        sta (PTR),y
+@nb:    inc cidx
+        inc ck
+        lda ck
+        cmp #3
+        bne @b
+        inc crow
+        lda crow
+        cmp #17
+        bne @row
+@done:  lda #1
+        sta curvis
+        rts
+
+hidecur:
+        lda curvis
+        beq @x
+        lda #0
+        sta curvis
+        sta crow
+@row:   jsr currow
+        bcs @x
+@b:     lda dbc
+        clc
+        adc ck
+        cmp #40
+        bcs @nb
+        ldx cidx
+        lda cursave,x
+        ldy ck
+        sta (PTR),y
+@nb:    inc cidx
+        inc ck
+        lda ck
+        cmp #3
+        bne @b
+        inc crow
+        lda crow
+        cmp #17
+        bne @row
+@x:     rts
+
+; mouse button pressed during play
+click:  lda over
+        beq @p
+        jmp newdeal
+@p:     lda mx
+        sta mt
+        lda mx+1
+        sta mt2
+        jsr div7
+        sta ccol
+        cmp #14
+        bcc @tab
+        cmp #17
+        bcs @tab
+        lda my
+        cmp #98
+        bcc @tab
+        cmp #134
+        bcs @tab
+        jmp kdraw
+@tab:   ldx #27
+@l:     lda st,x
+        beq @n
+        lda ccol
+        cmp cxt,x
+        bcc @n
+        sec
+        sbc cxt,x
+        cmp #3
+        bcs @n
+        lda my
+        cmp cyt,x
+        bcc @n
+        sec
+        sbc cyt,x
+        cmp #32
+        bcs @n
+        jsr isopen
+        bcs @open
+        jsr snderr
+        jmp mainloop
+@open:  stx mt
+        ldy #0
+@f:     lda avail,y
+        cmp mt
+        beq @fy
+        iny
+        cpy navail
+        bne @f
+        jmp mainloop
+@fy:    sty mt2
+        lda sel
+        bmi @ns
+        jsr invsel
+@ns:    lda mt
+        sta sel
+        lda mt2
+        sta cp
+        jsr invsel
+        jmp kplay
+@n:     dex
+        bpl @l
+        jmp mainloop
+
+curshp: .word $0001,$0003,$0007,$000F,$001F,$003F,$007F,$00FF,$01FF,$03FF,$07FF,$007F,$00F7,$00F3,$01E1,$01E0,$00C0
+curwht: .word $0000,$0000,$0002,$0006,$000E,$001E,$003E,$007E,$00FE,$01FE,$003E,$0036,$0062,$0060,$00C0,$00C0,$0000
 
 ; ---------- game logic ----------
 rand:   ldy #8
@@ -976,9 +1487,9 @@ sndend: lda msg
 t1:     .byte " TRIPEAKS SOLITAIRE ",0
 t2:     .byte "PLAY CARDS ONE HIGHER OR LOWER THAN THE",0
 t3:     .byte "WASTE CARD. CLEAR ALL 3 PEAKS TO WIN!",0
-t4:     .byte "PRESS ANY KEY TO DEAL (ESC QUITS)",0
-h1:     .byte "ARROWS:PICK  RETURN:PLAY  SPACE:DRAW",0
-h2:     .byte "N:NEW DEAL   ESC:QUIT",0
+t4:     .byte "CLICK OR PRESS A KEY TO DEAL (ESC QUIT)",0
+h1:     .byte "CLICK A CARD TO PLAY, THE DECK TO DRAW",0
+h2:     .byte "OR ARROWS/RETURN/SPACE  N:NEW  ESC:QUIT",0
 s_score: .byte "SCORE ",0
 s_run:  .byte "RUN ",0
 s_stock: .byte "STOCK ",0
@@ -1089,3 +1600,33 @@ st:     .res 28
 avail:  .res 28
 rowlo:  .res 192
 rowhi:  .res 192
+hasmouse: .res 1
+mslot:  .res 1
+mcn:    .res 1
+mn0:    .res 1
+mparm:  .res 1
+mvec:   .res 2
+mx:     .res 2
+my:     .res 1
+mstat:  .res 1
+dmx:    .res 2
+dmy:    .res 1
+curvis: .res 1
+dbc:    .res 1
+crow:   .res 1
+cidx:   .res 1
+ck:     .res 1
+mt:     .res 1
+mt2:    .res 1
+mq:     .res 1
+ccol:   .res 1
+bsh:    .res 1
+brow:   .res 1
+p0:     .res 1
+p1:     .res 1
+p2:     .res 1
+c0:     .res 1
+c1:     .res 1
+c2:     .res 1
+cursave: .res 51
+curtab: .res 714
