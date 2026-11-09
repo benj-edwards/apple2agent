@@ -2,6 +2,10 @@
 
 **Type a wish on your Apple II. Watch Claude build it. Press RETURN and play.**
 
+![TriPeaks Solitaire, written and tested by Claude, waiting to run on an Apple IIe](docs/images/apple2agent.jpg)
+
+*TriPeaks Solitaire, written and tested by Claude, waiting on a real Apple IIe for the RETURN key. The board on the right is a Floppy Emu holding the boot disk.*
+
 You talk to your Apple II in plain English. Claude writes the program (Applesoft BASIC or 6502 assembly), tests it in an Apple //e emulator exactly the way your machine will run it, looks at the screen, fixes what's wrong, and sends it over Ethernet to your real Apple II, ready to run. When you're done, press ESC and you're back at the `AGENT>` prompt, ready to ask for changes.
 
 ```
